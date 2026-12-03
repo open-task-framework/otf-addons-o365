@@ -177,20 +177,25 @@ class SharepointTransfer(RemoteTransferHandler):
         """Return False, as all files should go via the worker."""
         return False
 
-    def create_folder(self, parent_id: str | None, folder: str) -> str:
+    def create_folder(
+        self, parent_id: str | None, folder: str, drive_url: str | None = None
+    ) -> str:
         """Create a folder and return its ID.
 
         Args:
             parent_id (str): parent folder id
             folder (str): folder for the creation
+            drive_url (str, optional): drive containing the parent folder
         Returns:
             folder ID or empty string if creation is unsuccessful
         """
+        if drive_url is None:
+            drive_url = f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drive"
         # check if this is root folder or not
         if parent_id is None:
-            create_folder_url = f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drive/root/children"
+            create_folder_url = f"{drive_url}/root/children"
         else:
-            create_folder_url = f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drive/items/{parent_id}/children"
+            create_folder_url = f"{drive_url}/items/{parent_id}/children"
         response = self._request(
             "POST",
             create_folder_url,
@@ -350,41 +355,45 @@ class SharepointTransfer(RemoteTransferHandler):
         Returns:
             folder ID or empty string if creation is unsuccessful
         """
-        folders = destination_path.split("/")
+        drive_url, relative_path = self._get_drive_and_path(destination_path)
+        folders = [folder for folder in relative_path.split("/") if folder]
         current_parent = ""
         parent_id = None  # if root folder exists, no need for parent ID
+        if not folders:
+            response = self._request(
+                "GET",
+                f"{drive_url}/root",
+                headers={"Authorization": "Bearer " + self.credentials["access_token"]},
+                timeout=self.timeout,
+            )
+            response.raise_for_status()
+            return str(response.json()["id"])
         for folder in folders:
             # build the path depending on if parent exists
             current_path = f"{current_parent}/{folder}" if current_parent else folder
             # get folder url from current path
-            folder_url = self.get_file_url_from_path(current_path)
+            folder_url = f"{drive_url}/root:/{current_path}"
 
+            # The folder URL is path-based, not a drive item ID;
+            # resolve it to the actual item ID so it can be used in parentReference.id
+            response = self._request(
+                "GET",
+                folder_url,
+                headers={
+                    "Authorization": "Bearer " + self.credentials["access_token"],
+                },
+                timeout=self.timeout,
+            )
             # if folder doesn't exist, create it and get the actual item ID back
-            if folder_url is None:
+            if response.status_code == 404:
                 self.logger.info(f"Folder {folder} does not exist, creating")
-                folder_id = self.create_folder(parent_id, folder)
+                folder_id = self.create_folder(parent_id, folder, drive_url)
+            elif response.status_code == 200:
+                folder_id = response.json()["id"]
             else:
-                # get_file_url_from_path returns a path-based URL, not a drive item ID;
-                # resolve it to the actual item ID so it can be used in parentReference.id
-                response = self._request(
-                    "GET",
-                    folder_url,
-                    headers={
-                        "Authorization": "Bearer " + self.credentials["access_token"],
-                    },
-                    timeout=self.timeout,
-                )
-                if response.status_code == 404:
-                    self.logger.info(f"Folder {folder} does not exist, creating")
-                    folder_id = self.create_folder(parent_id, folder)
-                elif response.status_code == 200:
-                    folder_id = response.json()["id"]
-                else:
-                    self.logger.error(f"Failed to resolve folder: {current_path}")
-                    self.logger.error(response.json())
-                    raise RemoteTransferError(
-                        f"Failed to resolve folder: {current_path}"
-                    )
+                self.logger.error(f"Failed to resolve folder: {current_path}")
+                self.logger.error(response.json())
+                raise RemoteTransferError(f"Failed to resolve folder: {current_path}")
 
             # updating parent info for the next folder in sequence
             current_parent = current_path
@@ -415,28 +424,28 @@ class SharepointTransfer(RemoteTransferHandler):
 
         try:  # pylint: disable=too-many-nested-blocks
             # Build the path, depending if the directory is just "/" or "" or has a full path
-            dest_path = ""
-            if (directory and directory == "/") or not directory:
-                dest_path = "root/children"
-            elif directory:
-                dest_path = f"root:/{directory}:/children"
-
-            url = f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drive/{dest_path}"
+            # Check that our creds are valid
+            self.validate_or_refresh_creds()
+            drive_url, relative_path = self._get_drive_and_path(directory or "")
+            if relative_path:
+                url = f"{drive_url}/root:/{relative_path.rstrip('/')}:/children"
+            else:
+                url = f"{drive_url}/root/children"
 
             while True:
-                # Check that our creds are valid
-                self.validate_or_refresh_creds()
                 headers = {
                     "Authorization": "Bearer " + self.credentials["access_token"],
                     "Content-Type": "application/json",
                 }
 
-                response = self._request(
+                result = self._request(
                     "GET",
                     url,
                     headers=headers,
                     timeout=self.timeout,
-                ).json()
+                )
+                result.raise_for_status()
+                response = result.json()
 
                 if "value" in response and response["value"]:
                     for object_ in response["value"]:
@@ -467,6 +476,7 @@ class SharepointTransfer(RemoteTransferHandler):
 
                 if response.get("@odata.nextLink"):
                     url = response["@odata.nextLink"]
+                    self.validate_or_refresh_creds()
                 else:
                     break
 
@@ -769,59 +779,58 @@ class SharepointTransfer(RemoteTransferHandler):
     def tidy(self) -> None:
         """Nothing to tidy."""
 
+    def _get_drive_and_path(self, file_path: str) -> tuple[str, str]:
+        """Resolve a path to its drive URL and drive-relative path."""
+        site_url = f"https://graph.microsoft.com/v1.0/sites/{self.site_id}"
+        if not file_path.startswith("/") or file_path == "/":
+            return f"{site_url}/drive", re.sub(r"/+", "/", file_path).strip("/")
+
+        path_parts = file_path.split("/")
+        # Get the first part of the path, which is the document library name
+        library_name = path_parts[1]
+        # file path then needs to be the rest of the path
+        relative_path = re.sub(r"/+", "/", "/".join(path_parts[2:])).strip("/")
+
+        # If the path starts with a / then it's a document library, we need to get the id of the document library
+        # Do a GET request to /sites/{siteId}/drives to get the document libraries
+        url = f"{site_url}/drives"
+        while url:
+            response = self._request(
+                "GET",
+                url,
+                headers={"Authorization": "Bearer " + self.credentials["access_token"]},
+                timeout=self.timeout,
+            )
+            if response.status_code != 200:
+                self.logger.error("Failed to get document libraries")
+                self.logger.error(response.json())
+                raise RemoteTransferError("Failed to get document libraries")
+
+            result = response.json()
+            for document_library in result["value"]:
+                if document_library["name"] == library_name:
+                    return f"{site_url}/drives/{document_library['id']}", relative_path
+            url = result.get("@odata.nextLink")
+
+        self.logger.error(f"Failed to find document library with name {library_name}")
+        raise RemoteTransferError(
+            f"Failed to find Document Library named {library_name}"
+        )
+
     def get_file_url_from_path(self, file_path: str) -> str | None:
         """Returns the id for a sharepoint drive item from the path."""
+        if file_path.startswith("/") and "/" not in file_path.lstrip("/"):
+            file_path = file_path.lstrip("/")
         if file_path == "":  # We are dealing with the root folder
             item_url = (
                 f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drive/root"
             )
         else:
-            parts = file_path.split("/")
-            file_name = parts[-1]
-            # Remove the filename from the path
-            o365_file_path = "/".join(parts[:-1])
-
-            if o365_file_path.startswith("/"):
-                path_parts = o365_file_path.split("/")
-                # Get the first part of the path, which is the document library name
-                library_name = path_parts[1]
-                # file path then needs to be the rest of the path
-                o365_file_path = "/".join(path_parts[2:])
-
-                # If the path starts with a / then it's a document library, we need to get the id of the document library
-                # Do a GET request to /sites/{siteId}/drives to get the document libraries
-                response = self._request(
-                    "GET",
-                    f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drives",
-                    headers={
-                        "Authorization": "Bearer " + self.credentials["access_token"],
-                    },
-                    timeout=self.timeout,
-                )
-                if response.status_code != 200:
-                    self.logger.error("Failed to get document libraries")
-                    self.logger.error(response.json())
-                    raise RemoteTransferError("Failed to get document libraries")
-
-                document_libraries = response.json()["value"]
-
-                for document_library in document_libraries:
-                    if document_library["name"] == library_name:
-                        item_path = (
-                            f"{o365_file_path}/{file_name}"
-                            if o365_file_path
-                            else file_name
-                        )
-                        return f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drives/{document_library['id']}/root:/{item_path}"
-
-                self.logger.error(
-                    f"Failed to find document library with name {library_name}"
-                )
-                raise RemoteTransferError(
-                    f"Failed to find Document Library named {library_name}"
-                )
-
-            return f"https://graph.microsoft.com/v1.0/sites/{self.site_id}/drive/root:/{re.sub(r'/+', '/', file_path)}"
+            # Resolve the drive and path for the file.
+            drive_url, relative_path = self._get_drive_and_path(file_path)
+            if relative_path:
+                return f"{drive_url}/root:/{relative_path}"
+            return f"{drive_url}/root"
 
         response = self._request(
             "GET",

@@ -235,6 +235,61 @@ def test_sharepoint_filewatch_root(tmpdir, o365_creds):
     assert transfer_obj.run()
 
 
+def test_sharepoint_filewatch_root_mocked(tmpdir):
+    task_definition = {
+        "type": "transfer",
+        "source": deepcopy(sharepoint_filewatch_task_definition_source),
+        "destination": [deepcopy(local_destination_definition)],
+    }
+    task_definition["source"].update(
+        {
+            "siteHostname": "example.sharepoint.com",
+            "siteName": "example",
+            "directory": "",
+        }
+    )
+    task_definition["source"].pop("cacheableVariables")
+    task_definition["source"]["protocol"].update(
+        {"refreshToken": "token", "clientId": "client", "tenantId": "tenant"}
+    )
+    task_definition["destination"][0]["directory"] = tmpdir.strpath
+
+    site = MagicMock()
+    site.json.return_value = {"id": "site-id"}
+    listing = MagicMock()
+    listing.json.return_value = {
+        "value": [
+            {
+                "name": "test.txt",
+                "size": 4,
+                "lastModifiedDateTime": "2026-01-01T00:00:00Z",
+            }
+        ]
+    }
+    download = MagicMock(status_code=200, content=b"test")
+    with (
+        patch(
+            "opentaskpy.addons.o365.remotehandlers.sharepoint.get_access_token",
+            return_value={
+                "access_token": "token",
+                "refresh_token": "token",
+                "expiry": 4102444800,
+            },
+        ),
+        patch(
+            "opentaskpy.addons.o365.remotehandlers.sharepoint.requests.get",
+            side_effect=[site, listing, listing, download],
+        ) as request,
+    ):
+        transfer_obj = transfer.Transfer(None, "sharepoint_filewatch", task_definition)
+        assert transfer_obj.run()
+
+    assert tmpdir.join("test.txt").read_binary() == b"test"
+    assert request.call_args.args[0] == (
+        "https://graph.microsoft.com/v1.0/sites/site-id/drive/root:/test.txt:/content"
+    )
+
+
 def test_sharepoint_filewatch_sub_dir(tmpdir, o365_creds):
 
     # Load variables from the environment
