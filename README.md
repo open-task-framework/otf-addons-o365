@@ -62,7 +62,7 @@ JSON configs for transfers can be defined as follows:
 
 ### Handling of document libraries
 
-If you have a document library in your Sharepoint site, you can specify the name of the document library as part of the path. By default, if the destination path does not start with a `/`, then the file will be uploaded to the root of the site (The default Document Library), otherwise it will be uploaded to the document library specified in the first component of the path.
+For source and destination paths, a leading `/` selects the document library named by the first path component. For example, `/Example Library/Test/OUT` selects `Test/OUT` in the `Example Library` library. Paths without a leading `/` are relative to the site's default document library. An empty path or `/` selects the default library's root; `/Example Library` selects the named library's root.
 
 ## Example File Watch Only
 

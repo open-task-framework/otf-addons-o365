@@ -1,5 +1,9 @@
 # Changelog
 
+## v26.48.0
+
+- Fix handling of file uploads when uploading to Document Libraries other than the default one.
+
 ## v26.16.2
 
 - Some requests calls were missed from the retry logic. Ensured that all calls are retried.
